@@ -1,27 +1,55 @@
-name: 02. Main Branch Checks
+name: Sync fork from OpenViking
+run-name: Sync OpenViking main to fork base and main
 
+# The default branch is an exact upstream mirror. Dispatch the ci.yml workflow
+# (also dispatchable on base) with ref=automation/fork-sync to run this version.
 on:
   workflow_dispatch:
-  push:
-    branches: [ main ]
-    paths-ignore:
-      - 'docs/**'
-      - '**.md'
-      - 'LICENSE'
-      - 'CONTRIBUTING.md'
-      - '**.png'
-      - '**.jpg'
-      - '**.jpeg'
-      - '**.gif'
-      - '**.svg'
-      - '.gitignore'
-      - '.editorconfig'
 
 permissions:
-  actions: read
-  contents: read
-  security-events: write
+  contents: write
+
+concurrency:
+  group: sionswiki-upstream-sync
+  cancel-in-progress: false
 
 jobs:
-  security-scan:
-    uses: ./.github/workflows/_codeql.yml
+  sync:
+    if: github.repository == 'mrsions/sionswiki' && github.ref == 'refs/heads/automation/fork-sync'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Fast-forward base and rebase main
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin refs/heads/base refs/heads/main
+          base=$(git rev-parse origin/base)
+          main=$(git rev-parse origin/main)
+          git fetch --no-tags https://github.com/volcengine/OpenViking.git refs/heads/main
+          upstream=$(git rev-parse FETCH_HEAD)
+          if ! git merge-base --is-ancestor "$base" "$upstream"; then
+            echo "::error::Fork base has diverged from upstream; inspect before updating."
+            exit 1
+          fi
+          if [[ "$base" != "$upstream" ]]; then
+            git push origin "$upstream:refs/heads/base"
+          fi
+          if git merge-base --is-ancestor "$upstream" "$main"; then
+            echo "main already contains $upstream"
+            exit 0
+          fi
+          if git merge-base --is-ancestor "$main" "$upstream"; then
+            git push origin "$upstream:refs/heads/main"
+          else
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git checkout --detach "$main"
+            git rebase --rebase-merges "$upstream"
+            git push --force-with-lease="refs/heads/main:$main" origin HEAD:refs/heads/main
+          fi
