@@ -1,7 +1,7 @@
 name: Sync fork from OpenViking
 run-name: Sync OpenViking main to fork base and main
 
-# The default branch is an exact upstream mirror. Dispatch the ci.yml workflow
+# Dispatch the ci.yml workflow
 # (also dispatchable on base) with ref=automation/fork-sync to run this version.
 on:
   workflow_dispatch:
@@ -24,32 +24,45 @@ jobs:
           ref: main
           fetch-depth: 0
 
-      - name: Fast-forward base and rebase main
+      - name: Sync upstream code without upstream workflows
         shell: bash
         run: |
-          set -euo pipefail
-          git fetch --no-tags origin refs/heads/base refs/heads/main
-          base=$(git rev-parse origin/base)
-          main=$(git rev-parse origin/main)
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git fetch --no-tags https://github.com/volcengine/OpenViking.git refs/heads/main
           upstream=$(git rev-parse FETCH_HEAD)
-          if ! git merge-base --is-ancestor "$base" "$upstream"; then
-            echo "::error::Fork base has diverged from upstream; inspect before updating."
+          base=$(git rev-parse origin/base)
+          previous=$(git show -s --format='%(trailers:key=Upstream-Commit,valueonly)' "$base")
+          if [[ -z "$previous" ]]; then
+            previous=$(git merge-base "$base" "$upstream")
+          fi
+          if ! git merge-base --is-ancestor "$previous" "$upstream" ||
+             ! git diff --quiet "$previous" "$base" -- . ':(top,exclude).github/workflows'; then
+            echo "::error::Upstream history diverged or base has local code changes. Inspect before syncing."
             exit 1
           fi
-          if [[ "$base" != "$upstream" ]]; then
-            git push origin "$upstream:refs/heads/base"
-          fi
-          if git merge-base --is-ancestor "$upstream" "$main"; then
-            echo "main already contains $upstream"
-            exit 0
-          fi
-          if git merge-base --is-ancestor "$main" "$upstream"; then
-            git push origin "$upstream:refs/heads/main"
-          else
-            git config user.name 'github-actions[bot]'
-            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            git checkout --detach "$main"
-            git rebase --rebase-merges "$upstream"
-            git push --force-with-lease="refs/heads/main:$main" origin HEAD:refs/heads/main
-          fi
+          (
+            export GIT_INDEX_FILE="$RUNNER_TEMP/sync-base.index"
+            git read-tree "$base"
+            git restore --source="$upstream" --staged -- . ':(top,exclude).github/workflows'
+            tree=$(git write-tree)
+            if [[ "$tree" == "$(git rev-parse "$base^{tree}")" ]]; then
+              echo "No upstream changes outside .github/workflows"
+              exit 0
+            fi
+            snapshot=$(git commit-tree "$tree" -p "$base" -m 'chore(sync): import upstream code' -m "Upstream-Commit: $upstream")
+            git diff --exit-code "$base" "$snapshot" -- .github/workflows
+            git push origin "$snapshot:refs/heads/base"
+          )
+
+      - name: Integrate filtered base into main
+        shell: bash
+        run: |
+          git fetch --no-tags origin refs/heads/base:refs/remotes/origin/base refs/heads/main:refs/remotes/origin/main
+          base=$(git rev-parse origin/base)
+          main=$(git rev-parse origin/main)
+          if git merge-base --is-ancestor "$base" "$main"; then exit 0; fi
+          git checkout --detach "$main"
+          git rebase --rebase-merges "$base"
+          git diff --exit-code "$main" HEAD -- .github/workflows
+          git push --force-with-lease="refs/heads/main:$main" origin HEAD:refs/heads/main
