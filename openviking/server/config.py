@@ -44,6 +44,7 @@ from openviking_cli.utils.config.consts import (
     SYSTEM_CONFIG_DIR,
 )
 from openviking_cli.utils.config.meta_store_config import HTTPMetaStoreParams, MetaStoreConfig
+from openviking_cli.utils.config.pack_config import PackConfig as PackConfig
 from openviking_cli.utils.config.ttl_config import TTLConfig
 
 logger = get_logger(__name__)
@@ -445,13 +446,6 @@ class TempUploadConfig(BaseModel):
     cleanup_invalid_dirs: bool = False
 
 
-class PackConfig(BaseModel):
-    """OVPack export/backup sizing configuration."""
-
-    max_single_file_bytes: int = Field(256 * 1024 * 1024, gt=0)
-    default_part_size_bytes: int = Field(256 * 1024 * 1024, gt=0)
-
-
 class ToolOutputExternalizationConfig(BaseModel):
     """External storage controls for oversized tool outputs."""
 
@@ -721,7 +715,6 @@ def load_server_config(config_path: Optional[str] = None) -> ServerConfig:
     if isinstance(storage_data, dict) and storage_data.get("meta_store") is not None:
         try:
             meta_store = MetaStoreConfig.model_validate(storage_data["meta_store"])
-            meta = HTTPMetaStoreParams.model_validate(meta_store.params)
         except ValidationError as exc:
             raise ValueError(
                 format_validation_error(
@@ -735,14 +728,23 @@ def load_server_config(config_path: Optional[str] = None) -> ServerConfig:
         account_params = account_store.get("params", {})
         if not isinstance(account_params, dict) or account_params.keys() - {"read_only"}:
             raise ValueError("storage.meta_store allows only read_only in server.account_store.params")
-        server_data["account_store"] = {
-            **account_store,
-            "provider": "http",
-            "params": {
+        if meta_store.provider == "http":
+            meta = HTTPMetaStoreParams.model_validate(meta_store.params)
+            params = {
                 **account_params,
                 **meta.model_dump(include={"base_url", "token", "http_timeout_seconds"}),
                 "credential_encryption_key": meta.encryption_key,
-            },
+            }
+        else:
+            if account_params.get("read_only", False) is not False:
+                raise ValueError("SQLite meta storage does not support account read_only")
+            params = meta_store.sqlite_store_params(
+                "account", storage_data.get("workspace", "./data")
+            )
+        server_data["account_store"] = {
+            **account_store,
+            "provider": meta_store.provider,
+            "params": params,
         }
     elif (
         isinstance(account_store, dict)
